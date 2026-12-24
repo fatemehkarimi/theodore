@@ -4,8 +4,18 @@ import { isDevelopment } from '../../environment';
 import { ARROW_RIGHT, END } from '../../keys';
 import type { Node as EditorNode } from '../../nodes/Node';
 import { TextNode } from '../../nodes/textNode/TextNode';
-import type { Tree } from '../../types';
-import type { SelectionDesc } from '../selection/types';
+import {
+  formatToState,
+  hasFormat,
+  TEXT_FORMAT_NONE,
+  toggleFormatFlag,
+  type TextFormatState,
+} from '../../nodes/textNode/format';
+import type { Optional, Tree } from '../../types';
+import { COMMAND_INSERT_TEXT, COMMAND_REPLACE_TEXT } from '../commands';
+import type { HistoryCommand } from '../history/types';
+import type { EditorSelection, SelectionDesc } from '../selection/types';
+import { isEditorSelectionCollapsed } from '../selection/utils';
 
 type TextNodeUpdater = (textNode: TextNode) => void;
 
@@ -504,6 +514,7 @@ export function breakAndReplaceTextNode(
   ];
   const afterTextNode = new TextNode(assignNodeIndex());
   afterTextNode.setChild(afterText);
+  afterTextNode.setFormat(textNode.getFormat());
 
   const beforeTextNode = textNode.clone();
   beforeTextNode.setChild(beforeText);
@@ -537,6 +548,174 @@ const findGhostNodes = (tree: Tree) => {
   return tree.flat().filter((node) => node.isGhost());
 };
 
+type HistoryItem = Optional<Omit<HistoryCommand, 'transactionId'>, 'selection'>;
+
+type SelectedTextSegment = {
+  node: TextNode;
+  from: number;
+  to: number;
+};
+
+// returns the parts of text nodes covered by a non-collapsed selection.
+// non-text nodes (paragraph, emoji, ghost nodes) are skipped. a selection that
+// starts on a non-text node starts right after it, and a selection that ends on
+// a paragraph node ends right before it, matching selectRangeInDom.
+const getSelectedTextSegments = (
+  tree: Tree,
+  selection: EditorSelection,
+): SelectedTextSegment[] => {
+  if (selection == null || isEditorSelectionCollapsed(selection)) return [];
+  const flatNodes = tree.flat();
+  const { startSelection, endSelection } = selection;
+  const startIdx = flatNodes.findIndex(
+    (node) => node.getIndex() == startSelection.nodeIndex,
+  );
+  const endIdx = flatNodes.findIndex(
+    (node) => node.getIndex() == endSelection.nodeIndex,
+  );
+  if (startIdx == -1 || endIdx == -1 || startIdx > endIdx) return [];
+
+  const segments: SelectedTextSegment[] = [];
+  for (let i = startIdx; i <= endIdx; ++i) {
+    const node = flatNodes[i];
+    if (!node.isTextNode()) continue;
+    const from = i == startIdx ? startSelection.offset : 0;
+    const to = i == endIdx ? endSelection.offset : node.getChildLength();
+    if (from >= to) continue;
+    segments.push({ node: node as TextNode, from, to });
+  }
+  return segments;
+};
+
+// format of the text that would be typed at a collapsed selection
+const getCaretFormat = (tree: Tree, selection: EditorSelection): number => {
+  if (selection == null) return TEXT_FORMAT_NONE;
+  const node = findSelectedNodeToInsertText(
+    tree,
+    selection.startSelection.nodeIndex,
+  );
+  if (node != null && node.isTextNode()) return (node as TextNode).getFormat();
+  return TEXT_FORMAT_NONE;
+};
+
+// returns which formats are applied to the selection. for a range, a format is
+// active only when all selected text has it. for a collapsed selection, it is
+// the format of the text node at the caret.
+const getSelectionFormat = (
+  tree: Tree,
+  selection: EditorSelection,
+): TextFormatState => {
+  if (selection == null) return formatToState(TEXT_FORMAT_NONE);
+  if (isEditorSelectionCollapsed(selection))
+    return formatToState(getCaretFormat(tree, selection));
+
+  const segments = getSelectedTextSegments(tree, selection);
+  if (segments.length == 0) return formatToState(TEXT_FORMAT_NONE);
+  const commonFormat = segments.reduce(
+    (format, { node }) => format & node.getFormat(),
+    ~TEXT_FORMAT_NONE,
+  );
+  return formatToState(commonFormat);
+};
+
+// toggles a format flag on the text in the selection. text nodes that are
+// partially selected are split so that only the selected part changes. the
+// tree passed to this function is mutated, so it should be a cloned tree.
+// returns null when there is no text in the selection.
+const applyFormatToSelection = (
+  tree: Tree,
+  selection: EditorSelection,
+  flag: number,
+  assignNodeIndex: () => number,
+): {
+  tree: Tree;
+  historyItems: HistoryItem[];
+  startSelection: SelectionDesc;
+  endSelection: SelectionDesc;
+} | null => {
+  const segments = getSelectedTextSegments(tree, selection);
+  if (segments.length == 0) return null;
+
+  const shouldAddFormat = !segments.every(({ node }) =>
+    hasFormat(node.getFormat(), flag),
+  );
+  const newTree = [...tree];
+  const historyItems: HistoryItem[] = [];
+  let startSelection: SelectionDesc | null = null;
+  let endSelection: SelectionDesc | null = null;
+
+  for (const { node, from, to } of segments) {
+    const prevFormat = node.getFormat();
+    const newFormat = toggleFormatFlag(prevFormat, flag, shouldAddFormat);
+
+    if (newFormat == prevFormat) {
+      startSelection ??= { nodeIndex: node.getIndex(), offset: from };
+      endSelection = { nodeIndex: node.getIndex(), offset: to };
+      continue;
+    }
+
+    const text = node.getChildren() ?? '';
+    const beforeText = text.slice(0, from);
+    const selectedText = text.slice(from, to);
+    const afterText = text.slice(to);
+
+    historyItems.push({
+      command: COMMAND_REPLACE_TEXT,
+      nodeIndex: node.getIndex(),
+      prevState: node.toDescriptor(),
+    });
+
+    const pieces: TextNode[] = [];
+    let formattedNode: TextNode;
+    if (beforeText.length == 0) {
+      node.setChild(selectedText);
+      node.setFormat(newFormat);
+      formattedNode = node;
+      pieces.push(node);
+    } else {
+      node.setChild(beforeText);
+      pieces.push(node);
+      formattedNode = new TextNode(assignNodeIndex());
+      formattedNode.setChild(selectedText);
+      formattedNode.setFormat(newFormat);
+      pieces.push(formattedNode);
+      historyItems.push({
+        command: COMMAND_INSERT_TEXT,
+        nodeIndex: formattedNode.getIndex(),
+        prevState: null,
+      });
+    }
+
+    if (afterText.length > 0) {
+      const afterNode = new TextNode(assignNodeIndex());
+      afterNode.setChild(afterText);
+      afterNode.setFormat(prevFormat);
+      pieces.push(afterNode);
+      historyItems.push({
+        command: COMMAND_INSERT_TEXT,
+        nodeIndex: afterNode.getIndex(),
+        prevState: null,
+      });
+    }
+
+    const [pIdx, nodeIdx] = getNodeIndexInTree(newTree, node.getIndex());
+    newTree[pIdx] = [
+      ...newTree[pIdx].slice(0, nodeIdx),
+      ...pieces,
+      ...newTree[pIdx].slice(nodeIdx + 1),
+    ];
+
+    startSelection ??= { nodeIndex: formattedNode.getIndex(), offset: 0 };
+    endSelection = {
+      nodeIndex: formattedNode.getIndex(),
+      offset: formattedNode.getChildLength(),
+    };
+  }
+
+  if (startSelection == null || endSelection == null) return null;
+  return { tree: newTree, historyItems, startSelection, endSelection };
+};
+
 export {
   ALWAYS_IN_DOM_NODE_INDEX,
   ALWAYS_IN_DOM_NODE_SELECTION,
@@ -561,4 +740,7 @@ export {
   isSelectionAnchorSameAsFocus,
   keepCaretBeforeSuggestionHint,
   findGhostNodes,
+  getCaretFormat,
+  getSelectionFormat,
+  applyFormatToSelection,
 };

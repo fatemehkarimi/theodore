@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  convertTreeToMarkdown,
   convertTreeToText,
   EditorSelection,
   Theodore,
@@ -10,6 +11,7 @@ import 'theodore-js/style.css';
 import styles from '../App.module.scss';
 import { BlurInput } from '../BlurInput';
 import { AnimatedPicker, type PickerEmoji } from '../components/AnimatedPicker';
+import { FormatToolbar } from '../components/FormatToolbar';
 import { PlaygroundPageChrome } from '../components/PlaygroundPageChrome';
 import type { SelectionPreviewHandle } from '../components/SelectionPreview';
 import { SelectionPreview } from '../components/SelectionPreview';
@@ -105,6 +107,10 @@ const EditorPage = ({ useEmojiRenderer = true, title }: EditorPageProps) => {
   };
 
   const plainText = convertTreeToText(editorState.tree);
+  const markdown = convertTreeToMarkdown(editorState.tree);
+  // history only changes together with the tree, so it is up to date here
+  const canUndo =
+    editorState.historyHandle.history.getHistoryStack().length > 0;
 
   const handleCopy = async () => {
     await copyTextToClipboard(plainText);
@@ -142,6 +148,29 @@ const EditorPage = ({ useEmojiRenderer = true, title }: EditorPageProps) => {
               onSelectEmoji={handleSelectEmoji}
             />
             <div className={styles.editorActions}>
+              <FormatToolbar
+                editorState={editorState}
+                theodoreRef={theodoreRef}
+              />
+              <button
+                type="button"
+                className={styles.copyButton}
+                // keeps the focus (and the mobile keyboard) in the editor
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => theodoreRef.current?.undo()}
+                disabled={!canUndo}
+                data-testid="undo"
+                aria-label="Undo"
+              >
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 24 24"
+                  className={styles.copyButtonIcon}
+                >
+                  <path d="M12.5 8c-2.65 0-5.05.99-6.9 2.6L2 7v9h9l-3.62-3.62c1.39-1.16 3.16-1.88 5.12-1.88 3.54 0 6.55 2.31 7.6 5.5l2.37-.78C21.08 11.03 17.15 8 12.5 8z" />
+                </svg>
+                <span className={styles.buttonLabel}>Undo</span>
+              </button>
               <button
                 type="button"
                 className={styles.copyButton}
@@ -188,6 +217,19 @@ const EditorPage = ({ useEmojiRenderer = true, title }: EditorPageProps) => {
               data-testid="plain-text-preview"
             >
               {plainText}
+            </p>
+          </BlurInput>
+        </div>
+        <div
+          className={styles.theodoreStateInfo}
+          data-testid="markdown-section"
+        >
+          <BlurInput label="Markdown">
+            <p
+              className={styles.textPreviewWrapper}
+              data-testid="markdown-preview"
+            >
+              {markdown}
             </p>
           </BlurInput>
         </div>

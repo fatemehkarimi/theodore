@@ -59,6 +59,14 @@
   user-select: initial;
 }
 
+.theodore_bold {
+  font-weight: bold;
+}
+
+.theodore_italic {
+  font-style: italic;
+}
+
 .theodore_ghostText {
   color: rgba(0, 0, 0, 0.35);
   user-select: none;

@@ -162,11 +162,13 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 0 8px 8px 8px;
   position: relative;
 }
 
 .emojiIcon {
+  flex-shrink: 0;
   cursor: pointer;
 }
 
@@ -227,12 +229,60 @@
     outline: 2px solid rgba(93, 91, 80, 0.45);
     outline-offset: 2px;
   }
+
+  &:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  &:disabled:hover {
+    background-color: rgba(255, 255, 255, 0.6);
+  }
 }
 
 .editorActions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 8px;
+}
+
+@media (max-width: 480px) {
+  .copyButton {
+    min-width: auto;
+    padding: 6px 10px;
+  }
+
+  // icon only on small screens, the button keeps its aria-label
+  .buttonLabel {
+    display: none;
+  }
+}
+
+.formatToolbar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.formatButton {
+  min-width: 36px;
+  padding: 6px 8px;
+  font-size: 16px;
+}
+
+.formatButtonBold {
+  font-weight: bold;
+}
+
+.formatButtonItalic {
+  font-style: italic;
+}
+
+.formatButtonActive {
+  background-color: rgba(93, 91, 80, 0.16);
+  border-color: rgba(93, 91, 80, 0.5);
 }
 
 .copyButtonIcon {

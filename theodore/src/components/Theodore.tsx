@@ -75,6 +75,8 @@ const Theodore = React.forwardRef<HTMLDivElement, Props>(
       handleInsertSuggestion,
       clearAndSetContent,
       resetEditor,
+      formatText,
+      undo,
     } = useController(inputRef, setRemountKey, editorState, renderEmoji);
     useSuggestionHandlers(
       inputRef,
@@ -100,13 +102,21 @@ const Theodore = React.forwardRef<HTMLDivElement, Props>(
         rejectSuggestion: () => {
           rejectSuggestion();
         },
+        toggleFormat: (format) => {
+          formatText(format);
+        },
+        undo: () => {
+          undo();
+        },
       };
     }, [
       acceptSuggestion,
       clearAndSetContent,
+      formatText,
       insertEmoji,
       rejectSuggestion,
       resetEditor,
+      undo,
     ]);
 
     useEffect(() => {

@@ -1,5 +1,6 @@
 import {
   useLayoutEffect,
+  useRef,
   type Dispatch,
   type MutableRefObject,
   type SetStateAction,
@@ -28,6 +29,12 @@ import { GhostEmojiNode } from '../nodes/ghostEmojiNode/GhostEmojiNode';
 import { GhostTextNode } from '../nodes/ghostTextNode/GhostTextNode';
 import { Node as EditorNode } from '../nodes/Node';
 import ParagraphNode from '../nodes/paragraphNode/ParagraphNode';
+import {
+  formatTypeToFlag,
+  hasFormat,
+  toggleFormatFlag,
+  type TextFormatType,
+} from '../nodes/textNode/format';
 import { TextNode } from '../nodes/textNode/TextNode';
 import {
   convertDomSelectionToEditorSelection,
@@ -35,6 +42,7 @@ import {
   setCaretAfter,
   setCaretPosition,
 } from '../selection/selection';
+import type { EditorSelection } from './selection/types';
 import type {
   EditorState,
   Optional,
@@ -55,11 +63,13 @@ import {
 import { HistoryCommand } from './history/types';
 import {
   areNodeSelectionEqual,
+  areSelectionsEqual,
   isEditorSelectionCollapsed,
 } from './selection/utils';
 import {
   ALWAYS_IN_DOM_NODE_INDEX,
   ALWAYS_IN_DOM_NODE_SELECTION,
+  applyFormatToSelection,
   breakAndReplaceTextNode,
   cloneTree,
   findGhostNodes,
@@ -68,6 +78,7 @@ import {
   findNodeBefore,
   findSelectedNodeToInsertText,
   getDomNodeByNodeIndex,
+  getCaretFormat,
   getFirstEmoji,
   getNextNode,
   getNodeIndexInTree,
@@ -96,6 +107,12 @@ const useController = (
   const { getSelection, setSelection } = selectionHandle;
   const { history } = historyHandle;
   const shouldRenderEmojis = renderEmoji != undefined;
+  // format toggled while the selection is collapsed. it is applied to the next
+  // typed text and is valid only while the selection does not change.
+  const pendingFormatRef = useRef<{
+    format: number;
+    selection: EditorSelection;
+  } | null>(null);
 
   const handleKeyDown: React.KeyboardEventHandler = (event) => {
     const key = event.key;
@@ -110,8 +127,7 @@ const useController = (
       !event.shiftKey
     ) {
       event.preventDefault();
-      const newTree = handleUndo();
-      setTree(newTree);
+      undo();
       return;
     }
 
@@ -120,9 +136,15 @@ const useController = (
     }
 
     if (
-      event.ctrlKey &&
-      (event.code === 'KeyB' || event.code === 'KeyI' || event.code === 'KeyU')
+      (event.ctrlKey || event.metaKey) &&
+      (event.code === 'KeyB' || event.code === 'KeyI')
     ) {
+      event.preventDefault();
+      formatText(event.code === 'KeyB' ? 'bold' : 'italic');
+      return;
+    }
+
+    if (event.ctrlKey && event.code === 'KeyU') {
       event.preventDefault();
       return;
     }
@@ -139,6 +161,12 @@ const useController = (
     else delegateHandleToBrowser = true;
 
     if (!delegateHandleToBrowser) event.preventDefault();
+  };
+
+  const undo = () => {
+    pendingFormatRef.current = null;
+    const newTree = handleUndo();
+    setTree(newTree);
   };
 
   const handleUndo = () => {
@@ -235,6 +263,7 @@ const useController = (
                 // history of other commands
                 const newText = newNode.getChildren();
                 if (newText != null) (node as TextNode).setChild(newText);
+                (node as TextNode).setFormat(newNode.getFormat());
                 return node;
               } else return null;
             } else return null;
@@ -301,6 +330,10 @@ const useController = (
           // The browser fills the DOM here; onInput reconciles it into a cloned tree.
         }
       }
+    } else if (event.inputType == 'formatBold') {
+      formatText('bold');
+    } else if (event.inputType == 'formatItalic') {
+      formatText('italic');
     } else if (event.inputType == 'insertReplacementText') {
       // suggest autocorrect
       handleInsertReplacementText(event);
@@ -455,16 +488,46 @@ const useController = (
     setTree(renderedTree);
   };
 
+  const getValidPendingFormat = () => {
+    const pendingFormat = pendingFormatRef.current;
+    if (
+      pendingFormat == null ||
+      !areSelectionsEqual(pendingFormat.selection, getSelection())
+    ) {
+      pendingFormatRef.current = null;
+      return null;
+    }
+    return pendingFormat.format;
+  };
+
   const handleInsertTextFromKeyboard = (text: string) => {
+    const pendingFormat = getValidPendingFormat();
+    pendingFormatRef.current = null;
     const newTree = removeNodesInSelection();
     const node = findSelectedNodeToInsertText(
       newTree,
       getSelection()?.startSelection.nodeIndex,
     );
 
+    if (
+      pendingFormat != null &&
+      node != null &&
+      node.isTextNode() &&
+      (node as TextNode).getFormat() != pendingFormat
+    ) {
+      insertFormattedTextInTextNode(
+        newTree,
+        node as TextNode,
+        text,
+        pendingFormat,
+      );
+      return;
+    }
+
     if (node == null || node.getType() != 'text') {
       const textNode = new TextNode(assignNodeIndex());
       textNode.setChild(text);
+      if (pendingFormat != null) textNode.setFormat(pendingFormat);
       const selection = getSelection();
 
       const [subtreeIdx, nodeIdxInTree] = getNodeIndexInTree(
@@ -532,6 +595,119 @@ const useController = (
         offset: offset + text.length,
       });
     }
+  };
+
+  // inserts text with a format different from the format of the text node at
+  // the caret, by adding a new text node (and splitting the current one when
+  // the caret is in the middle of it).
+  const insertFormattedTextInTextNode = (
+    tree: Tree,
+    textNode: TextNode,
+    text: string,
+    format: number,
+  ) => {
+    const offset = getSelection()?.startSelection.offset ?? 0;
+    const prevText = textNode.getChildren() ?? '';
+    const newTextNode = new TextNode(assignNodeIndex());
+    newTextNode.setChild(text);
+    newTextNode.setFormat(format);
+
+    const historyItems: Optional<
+      Omit<HistoryCommand, 'transactionId'>,
+      'selection'
+    >[] = [];
+    let newTree = tree;
+
+    if (offset > 0 && offset < prevText.length) {
+      const [updatedTree, beforeTextNode, afterTextNode] =
+        breakAndReplaceTextNode(tree, textNode, offset, assignNodeIndex);
+      newTree = insertNodesInBetween(
+        updatedTree,
+        [newTextNode],
+        beforeTextNode.getIndex(),
+        afterTextNode.getIndex(),
+      );
+      historyItems.push(
+        {
+          command: COMMAND_INSERT_TEXT,
+          nodeIndex: afterTextNode.getIndex(),
+          prevState: null,
+        },
+        {
+          command: COMMAND_INSERT_TEXT,
+          nodeIndex: beforeTextNode.getIndex(),
+          prevState: prevText,
+        },
+      );
+    } else {
+      const [pIdx, nodeIdx] = getNodeIndexInTree(tree, textNode.getIndex());
+      if (pIdx == -1) return;
+      const insertIdx = offset == 0 ? nodeIdx : nodeIdx + 1;
+      newTree = [...tree];
+      newTree[pIdx] = [
+        ...tree[pIdx].slice(0, insertIdx),
+        newTextNode,
+        ...tree[pIdx].slice(insertIdx),
+      ];
+    }
+
+    historyItems.push({
+      command: COMMAND_INSERT_TEXT,
+      nodeIndex: newTextNode.getIndex(),
+      prevState: null,
+    });
+    history.pushAndCommit(historyItems);
+    setTree(newTree);
+    setSelection({
+      nodeIndex: newTextNode.getIndex(),
+      offset: newTextNode.getChildLength(),
+    });
+  };
+
+  const formatText = (type: TextFormatType) => {
+    const flag = formatTypeToFlag(type);
+    // selectionchange is dispatched asynchronously, so a shortcut pressed right
+    // after changing the selection (e.g. shift+arrow, then ctrl+b) can arrive
+    // before the editor selection is updated. sync it with the dom first.
+    handleInputSelectionChange();
+    const selection = getSelection();
+    if (selection == null) return;
+
+    if (isEditorSelectionCollapsed(selection)) {
+      const currentFormat =
+        getValidPendingFormat() ?? getCaretFormat(tree, selection);
+      pendingFormatRef.current = {
+        format: toggleFormatFlag(
+          currentFormat,
+          flag,
+          !hasFormat(currentFormat, flag),
+        ),
+        selection,
+      };
+      return;
+    }
+
+    pendingFormatRef.current = null;
+    let sourceTree = cloneTree(tree);
+    sourceTree = removeSuggestionFromTree(sourceTree, true);
+    const result = applyFormatToSelection(
+      sourceTree,
+      getSelection(),
+      flag,
+      assignNodeIndex,
+    );
+
+    if (result == null) {
+      // the suggestion and its history are already removed, so the tree
+      // should be updated too.
+      if (findGhostNodes(tree).length > 0) setTree(sourceTree);
+      return;
+    }
+
+    history.pushAndCommit(result.historyItems);
+    setTree(result.tree);
+    setSelection(result.startSelection, result.endSelection);
+    inputRef.current?.focus();
   };
 
   const handleDelete = (key: typeof BACKSPACE | typeof DELETE) => {
@@ -1420,15 +1596,18 @@ const useController = (
           const beforeText = text.slice(0, selection.offset);
           const afterText = text.slice(selection.offset);
 
+          const format = (selectedNode as TextNode).getFormat();
           if (beforeText.length > 0) {
             const textNode = new TextNode(assignNodeIndex());
             textNode.setChild(beforeText);
+            textNode.setFormat(format);
             pSubTree.push(textNode);
           }
 
           if (afterText.length > 0) {
             const textNode = new TextNode(assignNodeIndex());
             textNode.setChild(afterText);
+            textNode.setFormat(format);
             newPSubTree.push(textNode);
           }
           newPSubTree.push(...newTree[pIdx].slice(nodeIdx + 1));
@@ -1909,6 +2088,8 @@ const useController = (
     handleInsertSuggestion,
     clearAndSetContent,
     resetEditor,
+    formatText,
+    undo,
   };
 };
 
