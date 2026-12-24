@@ -1,5 +1,12 @@
 import { useCallback, useRef, useState } from 'react';
 import ParagraphNode from '../nodes/paragraphNode/ParagraphNode';
+import {
+  TEXT_FORMAT_BOLD,
+  TEXT_FORMAT_ITALIC,
+  TEXT_FORMAT_NONE,
+  hasFormat,
+} from '../nodes/textNode/format';
+import type { TextNode } from '../nodes/textNode/TextNode';
 import type { EditorState, EditorStateListener, Tree } from '../types';
 import { useHistory } from './history/useHistory';
 import { useSelection } from './selection/useSelection';
@@ -79,8 +86,70 @@ const convertTreeToText = (tree: Tree) => {
     .join('\n');
 };
 
+const escapeMarkdown = (text: string) => text.replace(/[\\*_]/g, '\\$&');
+
+const getMarkdownMarker = (format: number) =>
+  (hasFormat(format, TEXT_FORMAT_BOLD) ? '**' : '') +
+  (hasFormat(format, TEXT_FORMAT_ITALIC) ? '*' : '');
+
+const convertTextRunToMarkdown = (text: string, format: number) => {
+  const marker = getMarkdownMarker(format);
+  if (marker == '') return escapeMarkdown(text);
+
+  // emphasis markers must touch non-whitespace characters, so the leading and
+  // trailing whitespace is moved outside of them.
+  const [, leading, content, trailing] = text.match(
+    /^(\s*)([\s\S]*?)(\s*)$/,
+  ) as RegExpMatchArray;
+  if (content.length == 0) return text;
+  return `${leading}${marker}${escapeMarkdown(content)}${marker}${trailing}`;
+};
+
+const convertParagraphToMarkdown = (nodes: Tree[number]) => {
+  let result = '';
+  let runText = '';
+  let runFormat = TEXT_FORMAT_NONE;
+
+  const flushRun = () => {
+    result += convertTextRunToMarkdown(runText, runFormat);
+    runText = '';
+    runFormat = TEXT_FORMAT_NONE;
+  };
+
+  for (const node of nodes) {
+    const content = node.getContent();
+    // ghost nodes and empty text nodes have no content
+    if (content.length == 0) continue;
+
+    if (node.isTextNode()) {
+      const format = (node as TextNode).getFormat();
+      if (runText.length > 0 && format != runFormat) flushRun();
+      runFormat = format;
+      runText += content;
+    } else {
+      flushRun();
+      result += content;
+    }
+  }
+  flushRun();
+  return result;
+};
+
+// converts the tree to markdown. bold text is wrapped with ** and italic text
+// with *. paragraphs are joined with a new line, the same as convertTreeToText.
+const convertTreeToMarkdown = (tree: Tree) => {
+  return tree
+    .map((subTree) => convertParagraphToMarkdown(subTree.slice(1)))
+    .join('\n');
+};
+
 const isEditorEmpty = (tree: Tree) => {
   return tree.length === 0 || (tree.length === 1 && tree[0].length <= 1);
 };
 
-export { convertTreeToText, useEditorState, isEditorEmpty };
+export {
+  convertTreeToMarkdown,
+  convertTreeToText,
+  useEditorState,
+  isEditorEmpty,
+};
