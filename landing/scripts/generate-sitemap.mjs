@@ -12,6 +12,7 @@ const sitemapRules = [
   {
     type: 'app-static',
     appDir: file('src/app'),
+    excludedRoutes: ['/pre-release'],
     changefreq: 'weekly',
     priorityByLoc: (loc) => (loc === '/' ? '1' : '0.8'),
     sharedSources: [
